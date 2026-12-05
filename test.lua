@@ -1222,6 +1222,180 @@ describe("x_player_bridge Modular Architecture", function()
 		assert.is_false(x_player_bridge.is_module_active("mcl_cozy"))
 	end)
 
+	it("does not hook mcl_player.player_set_animation or let it override x_player_api locomotion", function()
+		reset_bridge_env()
+		core._enabled_mods["mcl_cozy"] = true
+		core._enabled_mods["mcl_player"] = true
+
+		local orig_mcl_anim = function() end
+		local mock_mcl_player = {
+			player_set_animation = orig_mcl_anim,
+		}
+		rawset(_G, "mcl_player", mock_mcl_player)
+
+		local mock_cozy
+		mock_cozy = {
+			players = {},
+			sit = function(_pos, _node, p)
+				mock_cozy.players[p:get_player_name()] = {vector.new(0, 0, 0), "sit"}
+			end,
+			lay = function(_pos, _node, p)
+				mock_cozy.players[p:get_player_name()] = {vector.new(0, 0, 0), "lay"}
+			end,
+			stand_up = function(p)
+				mock_cozy.players[p:get_player_name()] = nil
+			end,
+		}
+		rawset(_G, "mcl_cozy", mock_cozy)
+
+		dofile("init.lua")
+
+		assert.is_true(x_player_bridge.is_module_active("mcl_cozy"))
+		assert.equal(orig_mcl_anim, mock_mcl_player.player_set_animation)
+		assert.is_nil(mock_mcl_player._x_player_bridge_hooked)
+
+		local player = mock_env.join_player("MinecloniaFlyer")
+		player_api.set_model(player, "character.glb")
+
+		x_player_api.set_animation(player, "hover", 30, true, nil, false)
+		assert.equal("hover", x_player_api.get_animation(player).animation)
+
+		-- Simulate per-tick mcl_player globalstep animation calls on Mineclonia
+		mock_mcl_player.player_set_animation(player, "stand", 30)
+		assert.equal("hover", x_player_api.get_animation(player).animation)
+		mock_mcl_player.player_set_animation(player, "sneak_stand", 15)
+		assert.equal("hover", x_player_api.get_animation(player).animation)
+	end)
+
+	it("syncs and cleans up player_attached when mcl_cozy.sit is called via unwrapped reference", function()
+		reset_bridge_env()
+		core._enabled_mods["mcl_cozy"] = true
+
+		local mock_cozy
+		mock_cozy = {
+			players = {},
+			sit = function(_pos, _node, p)
+				mock_cozy.players[p:get_player_name()] = {vector.new(0, 0, 0), "sit"}
+			end,
+			lay = function(_pos, _node, p)
+				mock_cozy.players[p:get_player_name()] = {vector.new(0, 0, 0), "lay"}
+			end,
+			stand_up = function(p)
+				mock_cozy.players[p:get_player_name()] = nil
+			end,
+		}
+		-- Simulate a mod (e.g. mcl_decor) capturing on_rightclick = mcl_cozy.sit before x_player_bridge loads
+		local captured_sit = mock_cozy.sit
+		rawset(_G, "mcl_cozy", mock_cozy)
+
+		core.registered_nodes["default:dirt"] = {walkable = true}
+		core.get_node_or_nil = function(pos)
+			if pos.y < 0 then
+				return {name = "default:dirt"}
+			end
+			return {name = "air"}
+		end
+
+		dofile("init.lua")
+
+		local player = mock_env.join_player("DecorChairPlayer")
+		player._pos = {x = 0, y = 0.5, z = 0}
+		player_api.set_model(player, "character.glb")
+		local name = player:get_player_name()
+
+		captured_sit(nil, nil, player)
+		local pstate = x_player_api.get_player_state(player)
+		assert.equal("sit", pstate.locomotion)
+		assert.equal("sit", x_player_api.player_attached[name])
+
+		-- Simulate standing up without calling wrapped stand_up
+		mock_cozy.players[name] = nil
+		pstate = x_player_api.get_player_state(player)
+		assert.equal("stand", pstate.locomotion)
+		assert.is_nil(x_player_api.player_attached[name])
+
+		-- Ensure unrelated attachments (e.g. boat/cart) are not clobbered when cozy clears
+		captured_sit(nil, nil, player)
+		x_player_api.get_player_state(player)
+		assert.equal("sit", x_player_api.player_attached[name])
+		mock_cozy.players[name] = nil
+		x_player_api.player_attached[name] = true
+		pstate = x_player_api.get_player_state(player)
+		assert.is_true(x_player_api.player_attached[name])
+		assert.equal("sit", pstate.locomotion)
+		x_player_api.player_attached[name] = nil
+	end)
+
+	it("cleans up mcl_cozy attachment on lifecycle events without clobbering others", function()
+		reset_bridge_env()
+		core._enabled_mods["mcl_cozy"] = true
+
+		local mock_cozy
+		mock_cozy = {
+			players = {},
+			sit = function(_pos, _node, p)
+				mock_cozy.players[p:get_player_name()] = {vector.new(0, 0, 0), "sit"}
+			end,
+			lay = function(_pos, _node, p)
+				mock_cozy.players[p:get_player_name()] = {vector.new(0, 0, 0), "lay"}
+			end,
+			stand_up = function(p)
+				mock_cozy.players[p:get_player_name()] = nil
+			end,
+		}
+		rawset(_G, "mcl_cozy", mock_cozy)
+
+		dofile("init.lua")
+
+		local player = mock_env.join_player("CozyLifecyclePlayer")
+		player_api.set_model(player, "character.glb")
+		local name = player:get_player_name()
+		local mod_def = x_player_bridge.get_module("mcl_cozy")
+
+		mock_cozy.sit(nil, nil, player)
+		assert.equal("sit", x_player_api.player_attached[name])
+		mod_def:on_dieplayer(player)
+		assert.is_nil(x_player_api.player_attached[name])
+
+		mock_cozy.lay(nil, nil, player)
+		assert.equal("lay", x_player_api.player_attached[name])
+		mod_def:on_respawnplayer(player)
+		assert.is_nil(x_player_api.player_attached[name])
+
+		mock_cozy.sit(nil, nil, player)
+		assert.equal("sit", x_player_api.player_attached[name])
+		mod_def:on_leaveplayer(player)
+		assert.is_nil(x_player_api.player_attached[name])
+
+		-- Unrelated attachment must stay intact
+		mock_cozy.sit(nil, nil, player)
+		x_player_api.player_attached[name] = "boat"
+		mod_def:on_dieplayer(player)
+		mod_def:on_respawnplayer(player)
+		mod_def:on_leaveplayer(player)
+		assert.equal("boat", x_player_api.player_attached[name])
+		x_player_api.player_attached[name] = nil
+		mock_cozy.players[name] = nil
+
+		-- Death with stale mcl_cozy entry must preserve death lay pose and clear cozy attachment
+		mock_cozy.sit(nil, nil, player)
+		assert.equal("sit", x_player_api.player_attached[name])
+		player:set_hp(0)
+		local dead_state = x_player_api.get_player_state(player)
+		assert.equal("lay", dead_state.locomotion)
+		assert.is_nil(x_player_api.player_attached[name])
+		player:set_hp(20)
+		mock_cozy.players[name] = nil
+
+		-- Calling stand_up for a non-cozy attachment must not clobber attachment or animation
+		x_player_api.set_animation(player, "hover", 30, true, nil, false)
+		x_player_api.player_attached[name] = "boat"
+		mock_cozy.stand_up(player)
+		assert.equal("boat", x_player_api.player_attached[name])
+		assert.equal("hover", x_player_api.get_animation(player).animation)
+		x_player_api.player_attached[name] = nil
+	end)
+
 	it("loads i_have_hands integration when enabled and mod is present", function()
 		reset_bridge_env()
 		core._enabled_mods["i_have_hands"] = true
